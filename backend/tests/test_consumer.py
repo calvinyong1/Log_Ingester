@@ -5,16 +5,30 @@ from datetime import UTC, datetime
 
 import fakeredis
 import pytest
+import pytest_asyncio
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import get_settings
+from app.db import Base
 from app.logging_config import request_id_var
 from app.models import LogEvent
 from app.stream import DEAD_STREAM, GROUP, STREAM, EventProducer, ensure_group
 from app.worker.alerts import Notifier
 from app.worker.batch import process_batch
 from app.worker.consumer import Consumer
+
+
+@pytest_asyncio.fixture
+async def test_engine(tmp_path):
+    # A file, not :memory:. The in-memory pool is one shared connection, so a test
+    # polling for rows would roll back the running consumer's uncommitted insert.
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/consumer.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)
