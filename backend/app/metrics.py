@@ -95,6 +95,8 @@ class PipelineCollector(Collector):
         return pruned
 
     def _queue_wait(self) -> HistogramMetricFamily:
+        # HGETALL returns bytes unless the client uses decode_responses. float()
+        # accepts either, so only the keys need decoding.
         raw = {
             (k.decode() if isinstance(k, bytes) else k): float(v)
             for k, v in self._redis.hgetall(_WAIT_KEY).items()
@@ -119,5 +121,7 @@ def render(redis_conn: redis.Redis) -> bytes:
     # A throwaway registry per call keeps the collector's Redis connection from
     # becoming shared state.
     pipeline_registry = CollectorRegistry()
+    # Add PipelineCollector to the registry
     pipeline_registry.register(PipelineCollector(redis_conn))
+    # Returns the collected metrics from both registries as bytes
     return generate_latest(_ingest_registry) + generate_latest(pipeline_registry)
