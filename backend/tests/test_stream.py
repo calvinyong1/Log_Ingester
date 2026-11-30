@@ -74,6 +74,27 @@ def test_batch_size_is_bounded(monkeypatch: pytest.MonkeyPatch, bad: str) -> Non
         Settings()
 
 
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        # BLOCK 0 waits forever, so a quiet consumer would ignore SIGTERM.
+        ("INGEST_BLOCK_MS", "0"),
+        # Entries would be taken from a live consumer, and its keeper would spin.
+        ("INGEST_CLAIM_IDLE_MS", "999"),
+        # Every recovered event would be dead-lettered without being tried.
+        ("INGEST_MAX_DELIVERIES", "0"),
+        ("BATCH_TIMEOUT_SECONDS", "0"),
+    ],
+)
+def test_unsafe_ingest_settings_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, name: str, bad: str
+) -> None:
+    monkeypatch.setenv(name, bad)
+
+    with pytest.raises(ValidationError):
+        Settings()
+
+
 def test_ingest_defaults() -> None:
     s = Settings()
 

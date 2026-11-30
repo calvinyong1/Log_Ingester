@@ -40,6 +40,11 @@ def fast_settings(monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
 
 
+def _claim_idle(monkeypatch: pytest.MonkeyPatch, ms: int) -> None:
+    # Below what config accepts, so tests needn't wait for entries to go idle.
+    monkeypatch.setattr(get_settings(), "ingest_claim_idle_ms", ms)
+
+
 def _setting(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
     monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -156,7 +161,7 @@ async def test_stop_during_retry_leaves_entries_pending(consumer, r, monkeypatch
 async def test_held_entries_are_refreshed_without_raising_deliveries(
     consumer, r, monkeypatch
 ) -> None:
-    _setting(monkeypatch, "INGEST_CLAIM_IDLE_MS", "60")
+    _claim_idle(monkeypatch, 60)
     seen: list[dict] = []
 
     async def slow(entries, **kwargs):
@@ -177,7 +182,7 @@ async def test_held_entries_are_refreshed_without_raising_deliveries(
 async def test_recover_processes_own_and_abandoned_entries(
     consumer, r, session_factory, monkeypatch
 ) -> None:
-    _setting(monkeypatch, "INGEST_CLAIM_IDLE_MS", "0")
+    _claim_idle(monkeypatch, 0)
     seen: list[bool] = []
     _outage(monkeypatch, times=0, seen=seen)
     _publish(r, 2)
@@ -204,7 +209,7 @@ async def test_recover_leaves_another_consumers_fresh_entry_alone(consumer, r) -
 async def test_entry_over_the_delivery_cap_is_dead_lettered_unprocessed(
     consumer, r, session_factory, monkeypatch, owner: str
 ) -> None:
-    _setting(monkeypatch, "INGEST_CLAIM_IDLE_MS", "0")
+    _claim_idle(monkeypatch, 0)
     _publish(r)
     _read_as(r, owner)
     for _ in range(5):

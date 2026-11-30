@@ -36,12 +36,12 @@ class Settings(BaseSettings):
 
     # Consumer: events saved per batch, and how long an idle read blocks.
     ingest_batch_size: int = Field(500, ge=1, le=5000)
-    ingest_block_ms: int = 1000
+    ingest_block_ms: int = Field(1000, ge=1)
     # Unacknowledged entries idle this long are taken over from a dead consumer;
     # one delivered more than ingest_max_deliveries times is set aside.
-    ingest_claim_idle_ms: int = 90000
-    ingest_max_deliveries: int = 5
-    batch_timeout_seconds: int = 60
+    ingest_claim_idle_ms: int = Field(90000, ge=1000)
+    ingest_max_deliveries: int = Field(5, ge=1)
+    batch_timeout_seconds: int = Field(60, gt=0)
     # Producer-supplied timestamps outside this range are rejected: they would
     # land far from where the dashboard and rolling window look.
     timestamp_max_future_seconds: int = 300
