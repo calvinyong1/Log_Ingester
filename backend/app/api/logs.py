@@ -131,7 +131,7 @@ async def log_histogram(
 ) -> LogHistogram:
     filters = _event_filters(service, level, q)
 
-    end = _as_utc(end) if end else datetime.now(UTC)
+    end = _as_utc(end) if end is not None else datetime.now(UTC)
     if start is None:
         earliest = await session.scalar(
             select(func.min(LogEvent.timestamp)).where(*filters, LogEvent.timestamp < end)
