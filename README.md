@@ -192,7 +192,7 @@ docker compose logs api worker | grep <request-id>
 | `log_events_ingested_total{level}` | events accepted by `POST /logs` (resets when the API restarts) |
 | `ingest_queue_depth` | events accepted and not yet saved, including the batch in progress |
 | `ingest_failed_jobs` | events set aside because they could not be saved (stops rising near 10,000) |
-| `ingest_queue_wait_seconds` | histogram of the time from an event being queued to the consumer first reading it |
+| `ingest_queue_wait_seconds` | histogram of the time from an event being queued until its batch is saved (first delivery only) |
 | `rows_pruned_total{table}` | rows the retention prune has deleted from `log_events` and `alerts` |
 
 Prometheus (`localhost:9090`) scrapes it every 15s and Grafana (`localhost:3000`,
@@ -215,23 +215,38 @@ multiprocess mode.
 
 `python -m app.worker.consumer` reads up to `INGEST_BATCH_SIZE` (500) events at a
 time from the `logs:ingest` stream. A read returns as soon as anything is waiting,
-so batches grow only under load.
+so batches grow only under load. A batch is acknowledged and removed from the stream
+only after its insert commits.
 
 - **Database or Redis outage:** the batch is kept and retried with backoff for as
-  long as it takes. Nothing is dropped; queue depth rises and each retry is logged.
+  long as it takes; each retry is logged. The consumer drops nothing, and during a
+  database outage queue depth rises. Events are lost only if Redis loses its data.
 - **Bad data:** an event the database rejects, or one that can't be parsed, goes to
   the `logs:dead` stream and the rest of its batch is saved. Inspect with
-  `docker compose exec redis redis-cli XRANGE logs:dead - +`.
+  `docker compose exec redis redis-cli XRANGE logs:dead - +`. There is no replay
+  tool, and a retried batch can list the same event twice.
 - **Crash:** unacknowledged events are read again, one at a time, by the next start
   or another consumer. One delivered more than `INGEST_MAX_DELIVERIES` times is set
   aside.
+- **Shutdown:** on `SIGTERM` the consumer finishes the batch in progress and sends
+  waiting webhooks, within compose's 30 s grace period. A batch stuck retrying is
+  left for the next start. A webhook cut off by the limit is not resent (its alert
+  row is already saved).
 - **Alerts** are judged event by event, but a batch is saved before they are, so an
   alert's event list can show a few more events than its recorded total.
 - Redis has no persistent volume in the dev compose file, so recreating that
   container loses events not yet saved.
 
-Upgrading from the RQ worker: let its queue drain before switching, because the
-consumer does not read it.
+Settings (root `.env` for compose; a value out of range stops the worker starting):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INGEST_BATCH_SIZE` | 500 | most events per batch (1 to 5000) |
+| `INGEST_BLOCK_MS` | 1000 | how long an idle read waits (at least 1) |
+| `INGEST_CLAIM_IDLE_MS` | 90000 | idle time before another consumer takes over unacknowledged events (at least 1000) |
+| `INGEST_MAX_DELIVERIES` | 5 | deliveries before an event is set aside (at least 1) |
+| `BATCH_TIMEOUT_SECONDS` | 60 | limit on each database step (above 0) |
+
 
 ### Measured throughput
 
@@ -286,7 +301,7 @@ see [docs/backup-restore.md](docs/backup-restore.md).
 ```
 backend/    FastAPI app, worker, models, migrations, tests
 frontend/   Vite + React dashboard
-scripts/    pg_dump backup and restore
+scripts/    pg_dump backup and restore; load tests in bench/
 docker-compose.yml
 ```
 
