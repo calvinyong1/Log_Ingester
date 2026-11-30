@@ -1,18 +1,10 @@
-import redis
 from rq import Queue
 
-from app.config import get_settings
+from app.stream import get_redis_connection
 
 QUEUE_NAME = "ingest"
 
-_redis_conn: redis.Redis | None = None
-
-
-def get_redis_connection() -> redis.Redis:
-    global _redis_conn
-    if _redis_conn is None:
-        _redis_conn = redis.from_url(get_settings().redis_url)
-    return _redis_conn
+__all__ = ["QUEUE_NAME", "get_queue", "get_redis_connection"]
 
 
 def get_queue() -> Queue:

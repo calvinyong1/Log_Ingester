@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +37,14 @@ class Settings(BaseSettings):
     # Ingest: how often a failed worker job is retried and how long one may run.
     job_max_retries: int = 3
     job_timeout_seconds: int = 60
+    # Consumer: events saved per batch, and how long an idle read blocks.
+    ingest_batch_size: int = Field(500, ge=1, le=5000)
+    ingest_block_ms: int = 1000
+    # Unacknowledged entries idle this long are taken over from a dead consumer;
+    # one delivered more than ingest_max_deliveries times is set aside.
+    ingest_claim_idle_ms: int = 90000
+    ingest_max_deliveries: int = 5
+    batch_timeout_seconds: int = 60
     # Producer-supplied timestamps outside this range are rejected: they would
     # land far from where the dashboard and rolling window look.
     timestamp_max_future_seconds: int = 300
