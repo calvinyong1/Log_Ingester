@@ -44,14 +44,21 @@ INGESTED = Counter(
 
 
 def record_queue_wait(redis_conn: redis.Redis, seconds: float) -> None:
-    # Clock skew between hosts could give a negative wait; count it as zero so the
-    # sum never goes down.
-    seconds = max(seconds, 0.0)
-    field = next((str(b) for b in QUEUE_WAIT_BUCKETS if seconds <= b), _INF_FIELD)
+    record_queue_waits(redis_conn, [seconds])
+
+
+def record_queue_waits(redis_conn: redis.Redis, seconds: list[float]) -> None:
+    if not seconds:
+        return
     pipe = redis_conn.pipeline()
-    pipe.hincrby(_WAIT_KEY, field, 1)
-    pipe.hincrbyfloat(_WAIT_KEY, "sum", seconds)
-    pipe.hincrby(_WAIT_KEY, "count", 1)
+    for wait in seconds:
+        # Clock skew between hosts could give a negative wait; count it as zero so
+        # the sum never goes down.
+        wait = max(wait, 0.0)
+        field = next((str(b) for b in QUEUE_WAIT_BUCKETS if wait <= b), _INF_FIELD)
+        pipe.hincrby(_WAIT_KEY, field, 1)
+        pipe.hincrbyfloat(_WAIT_KEY, "sum", wait)
+        pipe.hincrby(_WAIT_KEY, "count", 1)
     pipe.execute()
 
 
