@@ -65,7 +65,9 @@ class PipelineCollector(Collector):
     def __init__(self, redis_conn: redis.Redis) -> None:
         self._redis = redis_conn
 
-    def collect(self) -> Iterator[GaugeMetricFamily | HistogramMetricFamily]:
+    def collect(
+        self,
+    ) -> Iterator[GaugeMetricFamily | HistogramMetricFamily | CounterMetricFamily]:
         queue = Queue(QUEUE_NAME, connection=self._redis)
         depth = GaugeMetricFamily("ingest_queue_depth", "Jobs waiting in the ingest queue.")
         depth.add_metric([], queue.count)
