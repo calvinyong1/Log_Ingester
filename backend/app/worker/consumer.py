@@ -25,6 +25,7 @@ from app.stream import (
 )
 from app.worker.alerts import Notifier
 from app.worker.batch import process_batch
+from app.worker.prune import prune_loop
 
 logger = logging.getLogger("app.worker.consumer")
 
@@ -101,25 +102,32 @@ class Consumer:
         delay = self._backoff_initial
         group_ready = False
         next_recovery = 0.0
-        while not stop.is_set():
-            try:
-                if not group_ready:
-                    ensure_group(self._redis)
-                    group_ready = True
-                if time.monotonic() >= next_recovery:
-                    await self.recover()
-                    next_recovery = (
-                        time.monotonic() + get_settings().ingest_claim_idle_ms / 1000
-                    )
-                await self.run_once()
-                delay = self._backoff_initial
-            except redis.exceptions.RedisError as exc:
-                logger.error("Redis unavailable, retrying: %s: %s", type(exc).__name__, exc)
-                # A restarted Redis has lost the stream and its group.
-                if "NOGROUP" in str(exc):
-                    group_ready = False
-                await self._pause(delay)
-                delay = min(delay * 2, self._backoff_max)
+        pruning = asyncio.create_task(
+            prune_loop(stop, session_factory=self._session_factory, redis_conn=self._redis)
+        )
+        try:
+            while not stop.is_set():
+                try:
+                    if not group_ready:
+                        ensure_group(self._redis)
+                        group_ready = True
+                    if time.monotonic() >= next_recovery:
+                        await self.recover()
+                        next_recovery = (
+                            time.monotonic() + get_settings().ingest_claim_idle_ms / 1000
+                        )
+                    await self.run_once()
+                    delay = self._backoff_initial
+                except redis.exceptions.RedisError as exc:
+                    logger.error("Redis unavailable, retrying: %s: %s", type(exc).__name__, exc)
+                    # A restarted Redis has lost the stream and its group.
+                    if "NOGROUP" in str(exc):
+                        group_ready = False
+                    await self._pause(delay)
+                    delay = min(delay * 2, self._backoff_max)
+        finally:
+            pruning.cancel()
+            await asyncio.gather(pruning, return_exceptions=True)
 
     async def _recovered(self, entry_id: bytes, fields: dict | None) -> None:
         if not fields:  # still listed as pending, but already deleted

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
@@ -14,8 +15,11 @@ from app.models import Alert, LogEvent
 from app.worker import prune
 from app.worker.prune import (
     PRUNE_JOB_PATH,
+    PRUNE_LOCK_KEY,
     ensure_prune_scheduled,
     prune_and_record,
+    prune_if_due,
+    prune_loop,
     prune_old_rows,
     run_prune_job,
     schedule_next_prune,
@@ -231,3 +235,63 @@ async def test_run_prune_job_comes_back_soon_when_the_cap_was_hit(
         assert 0 < wait <= prune.PRUNE_CATCHUP_DELAY_SECONDS + 1
     finally:
         get_settings.cache_clear()
+
+
+async def test_prune_runs_once_then_waits_for_the_lock(session_factory) -> None:
+    r = fakeredis.FakeStrictRedis()
+    await _seed(session_factory, _event(timedelta(days=400)))
+
+    first = await prune_if_due(session_factory=session_factory, redis_conn=r)
+    second = await prune_if_due(session_factory=session_factory, redis_conn=r)
+
+    assert first == {"log_events": 1, "alerts": 0}
+    assert second is None
+    assert 0 < r.ttl(PRUNE_LOCK_KEY) <= 3600
+
+
+async def test_disabled_retention_takes_no_lock(session_factory, retention_disabled) -> None:
+    r = fakeredis.FakeStrictRedis()
+
+    assert await prune_if_due(session_factory=session_factory, redis_conn=r) is None
+    assert r.exists(PRUNE_LOCK_KEY) == 0
+
+
+async def test_a_capped_prune_shortens_the_lock(
+    session_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = fakeredis.FakeStrictRedis()
+    monkeypatch.setattr(prune, "PRUNE_MAX_BATCHES_PER_RUN", 1)
+    monkeypatch.setenv("PRUNE_BATCH_SIZE", "2")
+    get_settings.cache_clear()
+    try:
+        await _seed(session_factory, *[_event(timedelta(days=400)) for _ in range(5)])
+
+        await prune_if_due(session_factory=session_factory, redis_conn=r)
+
+        assert 0 < r.ttl(PRUNE_LOCK_KEY) <= prune.PRUNE_CATCHUP_DELAY_SECONDS
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_prune_loop_survives_a_failing_pass_and_stops(
+    session_factory, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    failing = mock.AsyncMock(side_effect=RuntimeError("db"))
+    monkeypatch.setattr(prune, "prune_if_due", failing)
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        prune_loop(
+            stop,
+            session_factory=session_factory,
+            redis_conn=fakeredis.FakeStrictRedis(),
+            check_seconds=0.001,
+        )
+    )
+
+    async with asyncio.timeout(2):
+        while failing.await_count < 3:
+            await asyncio.sleep(0.001)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+    assert any(x.levelname == "ERROR" for x in caplog.records)

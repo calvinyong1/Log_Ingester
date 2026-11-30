@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -17,6 +19,7 @@ from app.queue import get_queue, get_redis_connection
 logger = logging.getLogger("app.worker.prune")
 
 PRUNE_JOB_PATH = "app.worker.prune.run_prune_job"
+PRUNE_LOCK_KEY = "lock:prune"
 
 # One run does at most this many batches per table, then hands the worker back:
 # the prune shares the only worker with ingest, so an unbounded run (first run on
@@ -86,6 +89,39 @@ async def prune_and_record(
     except redis.exceptions.RedisError:
         logger.warning("Could not record pruned row counts", exc_info=True)
     return deleted
+
+
+async def prune_if_due(
+    *, session_factory: async_sessionmaker | None = None, redis_conn: redis.Redis
+) -> dict[str, int] | None:
+    """Prune unless a pass ran within the interval. The Redis lock holds the
+    schedule, so it survives restarts and several consumers don't repeat it."""
+    settings = get_settings()
+    if settings.retention_days <= 0:
+        return None
+    if not redis_conn.set(PRUNE_LOCK_KEY, "1", nx=True, ex=settings.prune_interval_seconds):
+        return None
+    deleted = await prune_and_record(session_factory=session_factory, redis_conn=redis_conn)
+    cap = PRUNE_MAX_BATCHES_PER_RUN * settings.prune_batch_size
+    if any(count >= cap for count in deleted.values()):
+        redis_conn.expire(PRUNE_LOCK_KEY, PRUNE_CATCHUP_DELAY_SECONDS)
+    return deleted
+
+
+async def prune_loop(
+    stop: asyncio.Event,
+    *,
+    session_factory: async_sessionmaker | None = None,
+    redis_conn: redis.Redis,
+    check_seconds: float = 5.0,
+) -> None:
+    while not stop.is_set():
+        try:
+            await prune_if_due(session_factory=session_factory, redis_conn=redis_conn)
+        except Exception:
+            logger.exception("Retention prune failed")
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), check_seconds)
 
 
 def schedule_next_prune(

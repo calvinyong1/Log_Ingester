@@ -265,3 +265,19 @@ def test_notifier_logs_a_sender_that_raises(monkeypatch, caplog) -> None:
     notifier.close()
 
     assert any(x.levelname == "ERROR" for x in caplog.records)
+
+
+async def test_run_prunes_alongside_ingest(consumer, monkeypatch) -> None:
+    ran = asyncio.Event()
+
+    async def fake_loop(stop, **kwargs):
+        ran.set()
+        await asyncio.Event().wait()  # run() must cancel it on the way out
+
+    monkeypatch.setattr("app.worker.consumer.prune_loop", fake_loop)
+    stop = asyncio.Event()
+    task = asyncio.create_task(consumer.run(stop))
+
+    await asyncio.wait_for(ran.wait(), 2)
+    stop.set()
+    await asyncio.wait_for(task, 2)
