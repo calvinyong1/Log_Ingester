@@ -1,6 +1,9 @@
+import contextvars
 import logging
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 
 import httpx
 
@@ -68,6 +71,27 @@ def send_alert(
                     service,
                     max_attempts,
                 )
+
+
+class Notifier:
+    """Sends alerts on a small thread pool, so a slow webhook can't stall ingest."""
+
+    def __init__(self, max_workers: int = 4) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="alert")
+
+    def submit(self, **kwargs) -> None:
+        # The copied context keeps the request id on the lines logged by the thread.
+        context = contextvars.copy_context()
+        future = self._pool.submit(context.run, partial(send_alert, **kwargs))
+        future.add_done_callback(_log_failure)
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+
+
+def _log_failure(future: Future) -> None:
+    if exc := future.exception():
+        logger.error("Alert delivery crashed", exc_info=exc)
 
 
 def _describe(exc: httpx.HTTPError) -> str:
