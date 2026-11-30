@@ -1,31 +1,31 @@
 # Log Monitor
 
 Real-time log monitoring service: ingest application logs over HTTP, store them in
-Postgres, detect anomalies via a Redis/RQ worker, and visualise the stream in a
+Postgres, detect anomalies with a Redis Streams consumer, and visualise the stream in a
 React dashboard.
 
 ## Stack
 
 - **Backend:** FastAPI, async SQLAlchemy 2.0, Postgres 16, Alembic
-- **Queue:** Redis 7 + RQ
+- **Queue:** Redis 7 Streams, read in batches by one consumer
 - **Frontend:** Vite + React + TypeScript, Recharts
 - **Infra:** Docker Compose, run locally
 
 ## Status
 
-Backend, worker, and dashboard all work end to end locally via Docker
+Backend, consumer, and dashboard all work end to end locally via Docker
 Compose. Deployment is out of scope for now (see Future improvements).
 
-- `POST /logs` — requires an `X-API-Key` header; enqueues a log event onto Redis/RQ; returns `202` with an `event_id` (no database `id` — the worker persists it asynchronously). Messages are capped at 8192 characters and timestamps must be within the last 30 days and no more than 5 minutes ahead (`422` otherwise). Failed jobs are retried up to 3 times, and a redelivered `event_id` is stored once. Callers may send their own `event_id` (up to 64 characters of letters, digits, `.`, `_`, `:` and `-`) so a resend after a timeout is safe. If Redis is unreachable it returns `503`
+- `POST /logs` — requires an `X-API-Key` header; adds a log event to a Redis Stream; returns `202` with an `event_id` (no database `id` — the consumer saves it asynchronously). Messages are capped at 8192 characters and timestamps must be within the last 30 days and no more than 5 minutes ahead (`422` otherwise). Delivery is at least once and a redelivered `event_id` is stored once. Callers may send their own `event_id` (up to 64 characters of letters, digits, `.`, `_`, `:` and `-`) so a resend after a timeout is safe. If Redis is unreachable it returns `503`
 - `GET /logs` — query with filters (`service`, `level` (repeat it for several), `q` (case-insensitive substring of the message), `start`, `end`, `limit`, `cursor`); open, so the browser dashboard needs no secret. It is cursor-paged: the response is `{items, next_cursor}` (newest first, ties by id), and passing `next_cursor` back as `cursor` returns the next, older page; `next_cursor` is null on the last page. There is no `total`, because counting every match on each poll is what this avoids; the dashboard's "Events in range" tile comes from `/logs/histogram`. `q` scans the rows the other filters leave, so it stays quick at this scale; for large tables the next step is a `pg_trgm` GIN index on `message`
 - `GET /logs/services` — distinct service names, sorted; feeds the dashboard's service filter
 - `GET /logs/histogram` — per-level event counts in fixed time buckets (`service`, `level`, `q`, `start`, `end`, `buckets`; same filters as `GET /logs`), computed in the database so the chart covers the whole range
-- `GET /services/error-rates` — each service's current rolling error rate from the worker's Redis window, plus the configured window, threshold and minimum event count
-- `worker` service — persists events to Postgres, tracks a rolling per-service error rate, and alerts (stdout + optional webhook) when it crosses threshold. Each alert is saved to an `alerts` table first (if that insert fails, the cooldown is released so the next error retries it). The webhook gets a JSON body with a Discord-compatible `content` field plus `alert_id`, `fired_at`, `service`, `total`, `errors` and `error_rate`, and is tried up to 3 times on a transport error or non-2xx response. Mentions are disabled in the payload, so a service named `@everyone` can't ping a Discord server
-- `GET /alerts` and `GET /alerts/{id}/events` — alert history and the events inside the window that tripped each alert; read-only and open. Only the worker writes alerts, so the browser has no write path
+- `GET /services/error-rates` — each service's current rolling error rate from the consumer's Redis window, plus the configured window, threshold and minimum event count
+- `worker` service — reads the stream in batches, saves each batch to Postgres in one insert and acknowledges it only after the commit (see Ingest consumer), tracks a rolling per-service error rate, and alerts (stdout + optional webhook) when it crosses threshold. Each alert is saved to an `alerts` table first (if that insert fails, the cooldown is released so the next error retries it). The webhook gets a JSON body with a Discord-compatible `content` field plus `alert_id`, `fired_at`, `service`, `total`, `errors` and `error_rate`, and is tried up to 3 times on a transport error or non-2xx response. Mentions are disabled in the payload, so a service named `@everyone` can't ping a Discord server
+- `GET /alerts` and `GET /alerts/{id}/events` — alert history and the events inside the window that tripped each alert; read-only and open. Only the consumer writes alerts, so the browser has no write path
 - Dashboard — live filtered feed with pagination and Pause, a services rail showing each service's alert state, a stacked-by-severity chart and stat tiles that cover the whole range, and alert history
 - SQLAlchemy schema + Alembic migrations for `log_events` and `alerts`
-- `GET /metrics` — Prometheus text with the ingest count, queue depth, failed-job count and queue wait time; Prometheus and Grafana run in the dev compose file and the dashboard embeds the Grafana panels (see Metrics)
+- `GET /metrics` — Prometheus text with the ingest count, queue depth, failed-event count and queue wait time; Prometheus and Grafana run in the dev compose file and the dashboard embeds the Grafana panels (see Metrics)
 - Docker Compose for `api` + `worker` + `frontend` + `db` + `redis` + `prometheus` + `grafana`
 
 ## Quickstart
@@ -116,7 +116,7 @@ curl -i -X POST http://localhost:8000/logs \
   -d '{"service":"auth-api","level":"INFO","message":"demo event"}'
 ```
 
-The response is `202` with no `id`: the worker persists the event
+The response is `202` with no `id`: the consumer saves the event
 afterwards, so it appears in the table a moment later.
 
 ### 5. Show the API key check
@@ -176,8 +176,8 @@ locally with `LOG_FORMAT=json` in the root `.env`, then `docker compose up -d`.
 
 Every API response carries an `X-Request-ID` header (a well-formed one you send
 is kept, otherwise one is generated). The same id appears on the API access line
-and on the worker's lines for that event, so one request can be followed through
-both:
+and on the consumer's alert and dead-letter lines for that event. The consumer
+logs one line per batch, so to follow every event into it set `LOG_LEVEL=DEBUG`:
 
 ```bash
 docker compose logs api worker | grep <request-id>
@@ -190,9 +190,9 @@ docker compose logs api worker | grep <request-id>
 | Metric | Meaning |
 |---|---|
 | `log_events_ingested_total{level}` | events accepted by `POST /logs` (resets when the API restarts) |
-| `ingest_queue_depth` | jobs waiting for a worker |
-| `ingest_failed_jobs` | jobs that used up their retries |
-| `ingest_queue_wait_seconds` | histogram of the time from enqueue to a worker starting the job (first attempt only) |
+| `ingest_queue_depth` | events accepted and not yet saved, including the batch in progress |
+| `ingest_failed_jobs` | events set aside because they could not be saved (stops rising near 10,000) |
+| `ingest_queue_wait_seconds` | histogram of the time from an event being queued to the consumer first reading it |
 | `rows_pruned_total{table}` | rows the retention prune has deleted from `log_events` and `alerts` |
 
 Prometheus (`localhost:9090`) scrapes it every 15s and Grafana (`localhost:3000`,
@@ -203,34 +203,53 @@ older than `METRICS_RETENTION` (default `15d`); it can't follow the database pru
 so keep it equal to `RETENTION_DAYS`.
 
 Reading it: a rising `ingest_queue_depth` while the ingest rate is above zero
-means jobs aren't being drained (workers down or too slow); the wait histogram
-only records when a worker starts a job, so a dead worker shows up as queue depth,
+means events aren't being saved (consumer down, too slow, or retrying a database
+error, which it logs); the wait histogram only records when a batch is saved, so a
+stalled consumer shows up as queue depth,
 not as a latency spike. `/metrics` is unauthenticated (counts only), so block it
 at the proxy once deployed. The API keeps its counter in process memory, so run it
 as a single uvicorn process (the Dockerfile does); more would need Prometheus
 multiprocess mode.
 
+## Ingest consumer
+
+`python -m app.worker.consumer` reads up to `INGEST_BATCH_SIZE` (500) events at a
+time from the `logs:ingest` stream. A read returns as soon as anything is waiting,
+so batches grow only under load.
+
+- **Database or Redis outage:** the batch is kept and retried with backoff for as
+  long as it takes. Nothing is dropped; queue depth rises and each retry is logged.
+- **Bad data:** an event the database rejects, or one that can't be parsed, goes to
+  the `logs:dead` stream and the rest of its batch is saved. Inspect with
+  `docker compose exec redis redis-cli XRANGE logs:dead - +`.
+- **Crash:** unacknowledged events are read again, one at a time, by the next start
+  or another consumer. One delivered more than `INGEST_MAX_DELIVERIES` times is set
+  aside.
+- **Alerts** are judged event by event, but a batch is saved before they are, so an
+  alert's event list can show a few more events than its recorded total.
+- Redis has no persistent volume in the dev compose file, so recreating that
+  container loses events not yet saved.
+
+Upgrading from the RQ worker: let its queue drain before switching, because the
+consumer does not read it.
+
 ## Retention and backups
 
-The worker deletes `log_events` (by event `timestamp`) and `alerts` (by `fired_at`)
+The consumer deletes `log_events` (by event `timestamp`) and `alerts` (by `fired_at`)
 older than `RETENTION_DAYS` (default 15; `0` turns it off). One period covers both
 tables so an alert's event drill-down stays whole in the normal case (events with
 old producer timestamps are pruned by that timestamp, so a backfill can lose its
 drill-down early). The prune re-runs every `PRUNE_INTERVAL_SECONDS` (default
-hourly) in batches of `PRUNE_BATCH_SIZE` rows, each its own transaction. It shares
-the worker with ingest, so one run does at most 20 batches per table and, if that
-wasn't enough, comes back after 10 seconds, letting ingest jobs run in between.
-It reports `rows_pruned_total` on `/metrics`. Run one worker: a second one
-starting at the same time can start a second (harmless, wasteful) prune chain.
+hourly) in batches of `PRUNE_BATCH_SIZE` rows, each its own transaction. It runs
+alongside ingest, so one pass does at most 20 batches per table and, if that wasn't
+enough, comes back after 10 seconds. It reports `rows_pruned_total` on `/metrics`.
 
-Each run schedules the next, so a new `PRUNE_INTERVAL_SECONDS` takes effect after
-the next run, not at worker start. After an ungraceful restart the RQ scheduler can
-be down for a while (it retries its lock on a maintenance timer; about 13 minutes
-in testing), so the next prune is late by that much.
+A Redis lock holds the schedule, so only one consumer prunes per interval, and a new
+`PRUNE_INTERVAL_SECONDS` takes effect once the current lock expires.
 
 Ingest accepts producer timestamps up to `TIMESTAMP_MAX_AGE_DAYS` (30) old, so with
 the default retention an event stamped 20 days ago is accepted and then pruned on
-the next run.
+the next pass.
 
 `scripts/backup.sh` and `scripts/restore.sh` wrap `pg_dump` and `pg_restore`;
 see [docs/backup-restore.md](docs/backup-restore.md).
@@ -248,7 +267,7 @@ docker-compose.yml
 
 - **Move the event store to Elasticsearch at larger scale.** Postgres is enough
   for this workload and keeps ingest transactional (the unique `event_id` makes
-  job retries safe). If volume, retention or message search outgrows it (full-text
+  redelivery safe). If volume, retention or message search outgrows it (full-text
   search, very high sustained ingest, fast aggregations over huge ranges, months of
   retention), the plan is to index events in Elasticsearch or OpenSearch (with
   `event_id` as the document id, and index lifecycle management replacing the

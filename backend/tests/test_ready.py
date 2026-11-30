@@ -4,7 +4,7 @@ import redis
 from httpx import AsyncClient
 
 from app.main import app
-from app.queue import get_redis_connection
+from app.stream import get_redis_connection
 
 
 async def test_ready_ok_when_dependencies_respond(client: AsyncClient) -> None:

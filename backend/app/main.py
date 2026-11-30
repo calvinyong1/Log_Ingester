@@ -10,7 +10,7 @@ from app.db import get_session
 from app.logging_config import configure_logging
 from app.metrics import render
 from app.middleware import RequestContextMiddleware
-from app.queue import get_redis_connection
+from app.stream import get_redis_connection
 
 
 def create_app() -> FastAPI:

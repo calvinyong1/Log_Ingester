@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
-    # Rolling per-service error-rate window used by the worker
+    # Rolling per-service error-rate window used by the consumer
     error_rate_window_seconds: int = 300
     error_rate_threshold: float = 0.5
     error_rate_min_events: int = 5
@@ -34,9 +34,6 @@ class Settings(BaseSettings):
     webhook_max_attempts: int = 3
     webhook_timeout_seconds: float = 5.0
 
-    # Ingest: how often a failed worker job is retried and how long one may run.
-    job_max_retries: int = 3
-    job_timeout_seconds: int = 60
     # Consumer: events saved per batch, and how long an idle read blocks.
     ingest_batch_size: int = Field(500, ge=1, le=5000)
     ingest_block_ms: int = 1000

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import get_settings
 from app.db import get_session
 from app.main import app
-from app.queue import get_queue
+from app.stream import get_producer
 
 API_KEY = "test-key"
 PAYLOAD = {"service": "auth-api", "level": "ERROR", "message": "boom"}
@@ -27,7 +27,7 @@ def configured_key(monkeypatch: pytest.MonkeyPatch) -> str:
 
 @pytest_asyncio.fixture
 async def auth_client(
-    session_factory: async_sessionmaker[AsyncSession], fake_queue: mock.MagicMock
+    session_factory: async_sessionmaker[AsyncSession], fake_producer: mock.MagicMock
 ) -> AsyncIterator[AsyncClient]:
     """Like conftest's `client`, but without the require_api_key override, so
     the real check runs."""
@@ -37,7 +37,7 @@ async def auth_client(
             yield session
 
     app.dependency_overrides[get_session] = override_get_session
-    app.dependency_overrides[get_queue] = lambda: fake_queue
+    app.dependency_overrides[get_producer] = lambda: fake_producer
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -48,27 +48,27 @@ async def auth_client(
 
 
 async def test_post_without_key_is_rejected(
-    auth_client: AsyncClient, configured_key: str, fake_queue: mock.MagicMock
+    auth_client: AsyncClient, configured_key: str, fake_producer: mock.MagicMock
 ) -> None:
     r = await auth_client.post("/logs", json=PAYLOAD)
     assert r.status_code == 401
-    fake_queue.enqueue.assert_not_called()
+    fake_producer.publish.assert_not_called()
 
 
 async def test_post_with_wrong_key_is_rejected(
-    auth_client: AsyncClient, configured_key: str, fake_queue: mock.MagicMock
+    auth_client: AsyncClient, configured_key: str, fake_producer: mock.MagicMock
 ) -> None:
     r = await auth_client.post("/logs", json=PAYLOAD, headers={"X-API-Key": "nope"})
     assert r.status_code == 401
-    fake_queue.enqueue.assert_not_called()
+    fake_producer.publish.assert_not_called()
 
 
 async def test_post_with_correct_key_is_accepted(
-    auth_client: AsyncClient, configured_key: str, fake_queue: mock.MagicMock
+    auth_client: AsyncClient, configured_key: str, fake_producer: mock.MagicMock
 ) -> None:
     r = await auth_client.post("/logs", json=PAYLOAD, headers={"X-API-Key": API_KEY})
     assert r.status_code == 202, r.text
-    fake_queue.enqueue.assert_called_once()
+    fake_producer.publish.assert_called_once()
 
 
 async def test_key_is_checked_before_body_validation(
@@ -80,7 +80,7 @@ async def test_key_is_checked_before_body_validation(
 
 
 async def test_fails_closed_when_server_key_unset(
-    auth_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, fake_queue: mock.MagicMock
+    auth_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, fake_producer: mock.MagicMock
 ) -> None:
     monkeypatch.delenv("API_KEY", raising=False)
     get_settings.cache_clear()
@@ -90,7 +90,7 @@ async def test_fails_closed_when_server_key_unset(
             assert r.status_code == 401
     finally:
         get_settings.cache_clear()
-    fake_queue.enqueue.assert_not_called()
+    fake_producer.publish.assert_not_called()
 
 
 async def test_fails_closed_when_server_key_empty(
