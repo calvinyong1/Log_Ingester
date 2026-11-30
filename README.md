@@ -233,6 +233,33 @@ so batches grow only under load.
 Upgrading from the RQ worker: let its queue drain before switching, because the
 consumer does not read it.
 
+### Measured throughput
+
+One consumer against the previous single RQ worker (`main` at `d68e263`), two runs
+of each, measured with [`scripts/bench/`](scripts/bench/README.md).
+
+| Measure | RQ worker | Stream consumer |
+|---|---|---|
+| Draining a full queue, events/s | 40.7, 40.3 | 8,173, 8,323 |
+| Highest sustained rate, events/s | 30 (35 in one run of two) | at least 900, the highest offered |
+| Accept to commit at 20/s, median ms | 20.9, 20.9 | 5.7, 6.0 |
+| Accept to commit at 20/s, p95 ms | 37.9, 38.9 | 8.1, 7.6 |
+| Accept to commit at 20/s, p99 ms | 102.9, 124.0 | 14.6, 13.7 |
+| `POST /logs` at 20/s, median ms | 2.0, 2.0 | 5.5, 5.8 |
+
+- **Setup:** Apple M2 with 8 GB, Docker given 8 CPUs and 3.8 GiB, load generator on
+  the same machine. The machine was busy: load average 2 to 5.5 and 6.5 to 7.5 GB of
+  swap in use.
+- **Drain** is 5,000 queued events for RQ and 50,000 for the consumer, with no API
+  load.
+- **Sustained** means that over a 210 s run, after 30 s, the queue had no upward
+  trend and never held more than two seconds of arrivals. No limit was found for the
+  consumer. RQ held 40/s in neither run.
+- **`POST /logs` at 20/s** looks slower but follows how idle the machine is: in a 30 s
+  check with the worker stopped, `main` took 7.0 ms and this version 5.8 to 5.9 ms.
+  The likely cause (an inference) is that RQ's forking kept the CPU awake. From 300
+  to 900/s the median was 0.8 to 1.0 ms.
+
 ## Retention and backups
 
 The consumer deletes `log_events` (by event `timestamp`) and `alerts` (by `fired_at`)
