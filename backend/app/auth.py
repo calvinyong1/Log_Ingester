@@ -10,10 +10,11 @@ from app.config import get_settings
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-def require_api_key(key: str | None = Security(api_key_header)) -> None:
+async def require_api_key(key: str | None = Security(api_key_header)) -> None:
     """Reject the request unless X-API-Key matches the configured API_KEY.
 
     Fails closed: if API_KEY is unset or empty, every request is rejected.
+    Async only so FastAPI skips the threadpool hop; it must never block.
     """
     expected = get_settings().api_key
     if not key or not expected or not secrets.compare_digest(key, expected):

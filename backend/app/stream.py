@@ -40,7 +40,8 @@ class EventProducer:
         self._redis.xadd(STREAM, {_FIELD: json.dumps(payload)})
 
 
-def get_producer() -> EventProducer:
+async def get_producer() -> EventProducer:
+    # Async only so FastAPI skips the threadpool hop; creating the client does no I/O.
     return EventProducer(get_redis_connection())
 
 
