@@ -35,27 +35,42 @@ class ErrorRateTracker:
         now: float | None = None,
         event_id: str | None = None,
     ) -> WindowCounts:
+        return self.record_many([(service, level, event_id)], now=now)[0]
+
+    def record_many(
+        self, events: list[tuple[str, str, str | None]], now: float | None = None
+    ) -> list[WindowCounts]:
+        """Add (service, level, event_id) events in one round trip.
+
+        Returns each service's counts as of that event, so a burst inside a batch
+        is seen even when later events dilute it.
+        """
+        if not events:
+            return []
         now = time.time() if now is None else now
         cutoff = now - self._window_seconds
-        events_key = f"events:{service}"
-        errors_key = f"errors:{service}"
-        # With an event_id the member is stable, so a redelivered job is counted
-        # once (ZADD NX leaves the existing entry and its score alone).
-        member = f"id:{event_id}" if event_id else f"{now}:{uuid.uuid4().hex}"
 
         pipe = self._redis.pipeline()
-        pipe.zadd(events_key, {member: now}, nx=True)
-        pipe.zremrangebyscore(events_key, 0, cutoff)
-        pipe.expire(events_key, self._window_seconds * 2)
-        if level in ERROR_LEVELS:
-            pipe.zadd(errors_key, {member: now}, nx=True)
-        pipe.zremrangebyscore(errors_key, 0, cutoff)
-        pipe.expire(errors_key, self._window_seconds * 2)
-        pipe.zcard(events_key)
-        pipe.zcard(errors_key)
-        *_, total, errors = pipe.execute()
+        count_positions = []
+        for service, level, event_id in events:
+            events_key = f"events:{service}"
+            errors_key = f"errors:{service}"
+            # With an event_id the member is stable, so a redelivered event is counted
+            # once (ZADD NX leaves the existing entry and its score alone).
+            member = f"id:{event_id}" if event_id else f"{now}:{uuid.uuid4().hex}"
+            pipe.zadd(events_key, {member: now}, nx=True)
+            pipe.zremrangebyscore(events_key, 0, cutoff)
+            pipe.expire(events_key, self._window_seconds * 2)
+            if level in ERROR_LEVELS:
+                pipe.zadd(errors_key, {member: now}, nx=True)
+            pipe.zremrangebyscore(errors_key, 0, cutoff)
+            pipe.expire(errors_key, self._window_seconds * 2)
+            pipe.zcard(events_key)
+            pipe.zcard(errors_key)
+            count_positions.append(len(pipe) - 2)
+        results = pipe.execute()
 
-        return WindowCounts(total=total, errors=errors)
+        return [WindowCounts(total=results[i], errors=results[i + 1]) for i in count_positions]
 
     def acquire_alert_cooldown(self, service: str, cooldown_seconds: int) -> bool:
         """True if an alert should fire now; False if one already fired recently."""

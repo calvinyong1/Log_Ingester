@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.config import get_settings
 from app.main import app
-from app.queue import get_redis_connection
+from app.stream import get_redis_connection
 from app.worker.rate_limiter import ErrorRateTracker
 
 

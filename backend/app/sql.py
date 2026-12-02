@@ -1,6 +1,21 @@
 from sqlalchemy import Integer
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.dml import ReturningInsert
 from sqlalchemy.sql.expression import FunctionElement
+
+from app.models import LogEvent
+
+
+def insert_events(dialect_name: str, rows: list[dict]) -> ReturningInsert:
+    """One multi-row insert that skips event_ids already stored, returning the new ids."""
+    insert = sqlite.insert if dialect_name == "sqlite" else postgresql.insert
+    return (
+        insert(LogEvent)
+        .values(rows)
+        .on_conflict_do_nothing(index_elements=["event_id"])
+        .returning(LogEvent.id)
+    )
 
 
 class bucket_index(FunctionElement):  # noqa: N801 - reads like a SQL function

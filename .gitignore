@@ -53,3 +53,6 @@ coverage/
 *.log
 *.tsbuildinfo
 backups/
+
+# Load test output
+scripts/bench/results/

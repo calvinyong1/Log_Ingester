@@ -4,18 +4,16 @@ import redis
 from prometheus_client import CollectorRegistry, Counter, disable_created_metrics, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily
 from prometheus_client.registry import Collector
-from rq import Queue
-from rq.registry import FailedJobRegistry
 
-from app.queue import QUEUE_NAME
+from app.stream import DEAD_STREAM, STREAM
 
-# Seconds a job may wait between enqueue and a worker starting it. Finer at the
+# Seconds an event may wait between being queued and the consumer reading it. Finer at the
 # small end because most waits should be quick.
 QUEUE_WAIT_BUCKETS: tuple[float, ...] = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
 )  # fmt: skip
 
-# The worker is a separate process, so its latency numbers can't live in this
+# The consumer is a separate process, so its latency numbers can't live in this
 # one's memory: it adds each wait to this Redis hash and the API turns it into a
 # histogram on every scrape. Fields: str(bound) per finite bucket (counts are
 # per-bucket here, cumulative in the output), "inf", "sum" and "count".
@@ -43,15 +41,18 @@ INGESTED = Counter(
 )
 
 
-def record_queue_wait(redis_conn: redis.Redis, seconds: float) -> None:
-    # Clock skew between hosts could give a negative wait; count it as zero so the
-    # sum never goes down.
-    seconds = max(seconds, 0.0)
-    field = next((str(b) for b in QUEUE_WAIT_BUCKETS if seconds <= b), _INF_FIELD)
+def record_queue_waits(redis_conn: redis.Redis, seconds: list[float]) -> None:
+    if not seconds:
+        return
     pipe = redis_conn.pipeline()
-    pipe.hincrby(_WAIT_KEY, field, 1)
-    pipe.hincrbyfloat(_WAIT_KEY, "sum", seconds)
-    pipe.hincrby(_WAIT_KEY, "count", 1)
+    for wait in seconds:
+        # Clock skew between hosts could give a negative wait; count it as zero so
+        # the sum never goes down.
+        wait = max(wait, 0.0)
+        field = next((str(b) for b in QUEUE_WAIT_BUCKETS if wait <= b), _INF_FIELD)
+        pipe.hincrby(_WAIT_KEY, field, 1)
+        pipe.hincrbyfloat(_WAIT_KEY, "sum", wait)
+        pipe.hincrby(_WAIT_KEY, "count", 1)
     pipe.execute()
 
 
@@ -68,15 +69,14 @@ class PipelineCollector(Collector):
     def collect(
         self,
     ) -> Iterator[GaugeMetricFamily | HistogramMetricFamily | CounterMetricFamily]:
-        queue = Queue(QUEUE_NAME, connection=self._redis)
-        depth = GaugeMetricFamily("ingest_queue_depth", "Jobs waiting in the ingest queue.")
-        depth.add_metric([], queue.count)
+        depth = GaugeMetricFamily("ingest_queue_depth", "Events accepted and not yet saved.")
+        depth.add_metric([], self._redis.xlen(STREAM))
         yield depth
 
         failed = GaugeMetricFamily(
-            "ingest_failed_jobs", "Jobs that used up their retries and failed."
+            "ingest_failed_jobs", "Events set aside because they could not be saved."
         )
-        failed.add_metric([], FailedJobRegistry(queue=queue).count)
+        failed.add_metric([], self._redis.xlen(DEAD_STREAM))
         yield failed
 
         yield self._queue_wait()
@@ -111,7 +111,7 @@ class PipelineCollector(Collector):
 
         histogram = HistogramMetricFamily(
             "ingest_queue_wait_seconds",
-            "Seconds between a job being enqueued and a worker starting it.",
+            "Seconds between an event being queued and the consumer first reading it.",
         )
         histogram.add_metric([], buckets, raw.get("sum", 0.0))
         return histogram

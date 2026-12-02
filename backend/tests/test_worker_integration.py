@@ -3,13 +3,12 @@ import uuid
 
 import pytest
 import redis as redis_lib
-from rq import Queue
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 from app.models import LogEvent
-from app.queue import get_redis_connection
+from app.stream import get_producer
 
 
 def _redis_reachable() -> bool:
@@ -23,29 +22,27 @@ def _redis_reachable() -> bool:
         return False
 
 
-# Only meaningful with a real Redis + Postgres + a live worker process, i.e.
-# run via `docker compose exec api uv run pytest -q` where the `worker`
-# service is already consuming the same queue. Auto-skips otherwise so the
+# Only meaningful with a real Redis + Postgres + a live consumer, i.e. run via
+# `docker compose exec api uv run pytest -q` where the `worker` service is
+# already reading the same stream. Auto-skips otherwise so the
 # plain local `pytest -q` (sqlite, no redis) stays green.
 pytestmark = pytest.mark.skipif(
     not _redis_reachable(), reason="requires live Redis + Postgres (run inside docker compose)"
 )
 
 
-async def test_enqueued_job_is_processed_by_the_live_worker() -> None:
-    """Enqueues onto the real "ingest" queue and waits for the compose
-    `worker` service — a separate, already-running process — to pick it up
-    and persist it. Deliberately does not run its own consumer: a competing
-    consumer would race the real worker for the same job."""
+async def test_published_event_is_saved_by_the_live_consumer() -> None:
+    """Publishes to the real stream and waits for the compose `worker` service, a
+    separate process, to save it. Deliberately runs no consumer of its own: it
+    would race the real one for the same entry."""
     settings = get_settings()
-    queue = Queue("ingest", connection=get_redis_connection())
 
     engine = create_async_engine(settings.database_url)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
     service = f"itest-{uuid.uuid4().hex[:8]}"
-    queue.enqueue(
-        "app.worker.tasks.process_log_event",
+    producer = await get_producer()
+    await producer.publish(
         {
             "service": service,
             "level": "INFO",
@@ -55,7 +52,7 @@ async def test_enqueued_job_is_processed_by_the_live_worker() -> None:
     )
 
     rows = []
-    for _ in range(20):  # up to ~10s for the live worker to process the job
+    for _ in range(20):  # up to ~10s for the live consumer to save it
         async with session_factory() as session:
             rows = (
                 (await session.execute(select(LogEvent).where(LogEvent.service == service)))

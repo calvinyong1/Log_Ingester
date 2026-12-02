@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import redis
 from fastapi import Depends, FastAPI, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +13,13 @@ from app.db import get_session
 from app.logging_config import configure_logging
 from app.metrics import render
 from app.middleware import RequestContextMiddleware
-from app.queue import get_redis_connection
+from app.stream import close_async_redis, get_redis_connection
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    yield
+    await close_async_redis()
 
 
 def create_app() -> FastAPI:
@@ -18,6 +27,7 @@ def create_app() -> FastAPI:
     configure_logging(settings.log_level, settings.log_format)
     app = FastAPI(
         title="Log Monitor",
+        lifespan=lifespan,
         version="0.1.0",
         description="Ingest, store, and detect anomalies in application logs.",
     )

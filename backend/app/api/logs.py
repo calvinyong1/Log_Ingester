@@ -4,19 +4,15 @@ from datetime import UTC, datetime, timedelta
 
 import redis
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.concurrency import run_in_threadpool
-from rq import Queue, Retry
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import require_api_key
-from app.config import Settings, get_settings
 from app.db import get_session
 from app.logging_config import request_id_var
 from app.metrics import INGESTED
 from app.models import LogEvent
 from app.pagination import decode_cursor, encode_cursor
-from app.queue import get_queue
 from app.schemas import (
     HistogramBucket,
     LogEventAccepted,
@@ -27,13 +23,11 @@ from app.schemas import (
     LogLevel,
 )
 from app.sql import bucket_index
+from app.stream import EventProducer, get_producer
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/logs", tags=["logs"])
-
-# Seconds before each retry of a failed job; the last value repeats.
-RETRY_INTERVALS = [5, 30, 120]
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 MIN_HISTOGRAM_SPAN = timedelta(seconds=60)
@@ -73,16 +67,12 @@ def _event_filters(
 )
 async def ingest_log(
     payload: LogEventIn,
-    queue: Queue = Depends(get_queue),
-    settings: Settings = Depends(get_settings),
+    producer: EventProducer = Depends(get_producer),
 ) -> LogEventAccepted:
     timestamp = payload.timestamp or datetime.now(UTC)
     event_id = payload.event_id or uuid.uuid4().hex
     try:
-        # enqueue is a blocking Redis call; keep it off the event loop.
-        await run_in_threadpool(
-            queue.enqueue,
-            "app.worker.tasks.process_log_event",
+        await producer.publish(
             {
                 "event_id": event_id,
                 "request_id": request_id_var.get(),
@@ -90,12 +80,10 @@ async def ingest_log(
                 "level": payload.level,
                 "message": payload.message,
                 "timestamp": timestamp.isoformat(),
-            },
-            retry=Retry(max=settings.job_max_retries, interval=RETRY_INTERVALS),
-            job_timeout=settings.job_timeout_seconds,
+            }
         )
     except redis.exceptions.RedisError as exc:
-        logger.exception("Failed to enqueue log event")
+        logger.exception("Failed to publish log event")
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "Ingest queue unavailable, retry shortly"
         ) from exc

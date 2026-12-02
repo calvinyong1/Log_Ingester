@@ -31,8 +31,8 @@ async def _seed(
         await session.commit()
 
 
-async def test_ingest_returns_202_and_queues_job(
-    client: AsyncClient, fake_queue: mock.MagicMock
+async def test_ingest_returns_202_and_publishes_the_event(
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
     # Whole seconds so the Z-suffixed echo below is exact; must be recent enough
     # to pass the timestamp age check.
@@ -54,12 +54,11 @@ async def test_ingest_returns_202_and_queues_job(
     assert body["message"] == "boom"
     assert body["timestamp"] == ts.isoformat().replace("+00:00", "Z")
 
-    fake_queue.enqueue.assert_called_once()
-    (job_path, job_payload), _ = fake_queue.enqueue.call_args
-    assert job_path == "app.worker.tasks.process_log_event"
-    assert job_payload["service"] == "auth-api"
-    assert job_payload["level"] == "ERROR"
-    assert job_payload["message"] == "boom"
+    fake_producer.publish.assert_awaited_once()
+    (payload,), _ = fake_producer.publish.call_args
+    assert payload["service"] == "auth-api"
+    assert payload["level"] == "ERROR"
+    assert payload["message"] == "boom"
 
 
 async def test_ingest_rejects_unknown_level(client: AsyncClient) -> None:
@@ -261,20 +260,18 @@ async def test_histogram_rejects_bad_bucket_count(client: AsyncClient) -> None:
         assert r.status_code == 422
 
 
-async def test_ingest_gives_job_an_event_id_and_retry_policy(
-    client: AsyncClient, fake_queue: mock.MagicMock
+async def test_ingest_gives_the_event_an_event_id(
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
     r = await client.post("/logs", json={"service": "x", "level": "INFO", "message": "hi"})
     assert r.status_code == 202
 
-    (_, job_payload), kwargs = fake_queue.enqueue.call_args
-    assert job_payload["event_id"]
-    assert kwargs["retry"].max == 3
-    assert kwargs["job_timeout"] == 60
+    (payload,), _ = fake_producer.publish.call_args
+    assert payload["event_id"]
 
 
-async def test_ingest_puts_the_request_id_in_the_job_payload(
-    client: AsyncClient, fake_queue: mock.MagicMock
+async def test_ingest_puts_the_request_id_in_the_payload(
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
     r = await client.post(
         "/logs",
@@ -282,21 +279,21 @@ async def test_ingest_puts_the_request_id_in_the_job_payload(
         headers={"X-Request-ID": "req-123"},
     )
 
-    (_, job_payload), _ = fake_queue.enqueue.call_args
-    assert job_payload["request_id"] == "req-123"
+    (payload,), _ = fake_producer.publish.call_args
+    assert payload["request_id"] == "req-123"
     assert r.headers["X-Request-ID"] == "req-123"
 
 
 async def test_ingest_keeps_client_supplied_event_id(
-    client: AsyncClient, fake_queue: mock.MagicMock
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
     r = await client.post(
         "/logs",
         json={"service": "x", "level": "INFO", "message": "hi", "event_id": "abc-123"},
     )
     assert r.status_code == 202
-    (_, job_payload), _ = fake_queue.enqueue.call_args
-    assert job_payload["event_id"] == "abc-123"
+    (payload,), _ = fake_producer.publish.call_args
+    assert payload["event_id"] == "abc-123"
 
 
 @pytest.mark.parametrize("bad_id", ["has space", "line\nbreak", "x" * 65, ""])
@@ -309,9 +306,9 @@ async def test_ingest_rejects_malformed_event_id(client: AsyncClient, bad_id: st
 
 
 async def test_ingest_returns_503_when_redis_is_down(
-    client: AsyncClient, fake_queue: mock.MagicMock
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
-    fake_queue.enqueue.side_effect = redis.exceptions.ConnectionError("down")
+    fake_producer.publish.side_effect = redis.exceptions.ConnectionError("down")
     r = await client.post("/logs", json={"service": "x", "level": "INFO", "message": "hi"})
     assert r.status_code == 503
 
@@ -363,10 +360,10 @@ async def test_accepted_event_increments_the_ingest_counter(client: AsyncClient)
     assert _ingested("ERROR") == before + 1
 
 
-async def test_enqueue_failure_does_not_increment_the_counter(
-    client: AsyncClient, fake_queue: mock.MagicMock
+async def test_publish_failure_does_not_increment_the_counter(
+    client: AsyncClient, fake_producer: mock.MagicMock
 ) -> None:
-    fake_queue.enqueue.side_effect = redis.exceptions.ConnectionError("down")
+    fake_producer.publish.side_effect = redis.exceptions.ConnectionError("down")
     before = _ingested("ERROR")
 
     r = await client.post(

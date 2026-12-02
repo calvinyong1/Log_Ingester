@@ -5,12 +5,10 @@ import pytest
 import redis
 from httpx import AsyncClient
 from prometheus_client.parser import text_string_to_metric_families
-from rq import Queue
-from rq.registry import FailedJobRegistry
 
 from app.main import app
-from app.metrics import INGESTED, QUEUE_WAIT_BUCKETS, record_pruned, record_queue_wait, render
-from app.queue import get_redis_connection
+from app.metrics import INGESTED, QUEUE_WAIT_BUCKETS, record_pruned, record_queue_waits, render
+from app.stream import STREAM, Entry, dead_letter, get_redis_connection, stream_fields
 
 
 @pytest.fixture
@@ -30,18 +28,15 @@ def _value(output: bytes, name: str, **labels: str) -> float:
     return _samples(output)[(name, tuple(sorted(labels.items())))]
 
 
-def test_queue_depth_counts_waiting_jobs(redis_conn) -> None:
-    queue = Queue("ingest", connection=redis_conn)
+def test_queue_depth_counts_unsaved_events(redis_conn) -> None:
     for _ in range(3):
-        queue.enqueue("app.worker.tasks.process_log_event", {})
+        redis_conn.xadd(STREAM, stream_fields({}))
 
     assert _value(render(redis_conn), "ingest_queue_depth") == 3
 
 
-def test_failed_jobs_counts_the_failed_registry(redis_conn) -> None:
-    registry = FailedJobRegistry(queue=Queue("ingest", connection=redis_conn))
-    # A far-future score so RQ's cleanup treats the entry as unexpired.
-    redis_conn.zadd(registry.key, {"some-job-id": 4_000_000_000})
+def test_failed_jobs_counts_dead_letters(redis_conn) -> None:
+    dead_letter(redis_conn, Entry("1-0", b"{}"), "boom")
 
     assert _value(render(redis_conn), "ingest_failed_jobs") == 1
 
@@ -57,7 +52,7 @@ def test_empty_queue_and_no_latency_data_render_valid_output(redis_conn) -> None
 
 def test_record_queue_wait_fills_buckets_sum_and_count(redis_conn) -> None:
     for seconds in (0.003, 0.02, 0.02, 0.3, 4):
-        record_queue_wait(redis_conn, seconds)
+        record_queue_waits(redis_conn, [seconds])
 
     output = render(redis_conn)
     assert _value(output, "ingest_queue_wait_seconds_bucket", le="0.005") == 1
@@ -70,7 +65,7 @@ def test_record_queue_wait_fills_buckets_sum_and_count(redis_conn) -> None:
 
 
 def test_wait_above_the_last_bucket_lands_in_inf(redis_conn) -> None:
-    record_queue_wait(redis_conn, 120)
+    record_queue_waits(redis_conn, [120])
 
     output = render(redis_conn)
     assert _value(output, "ingest_queue_wait_seconds_bucket", le="60.0") == 0
@@ -78,7 +73,7 @@ def test_wait_above_the_last_bucket_lands_in_inf(redis_conn) -> None:
 
 
 def test_negative_wait_is_clamped_to_zero(redis_conn) -> None:
-    record_queue_wait(redis_conn, -1)
+    record_queue_waits(redis_conn, [-1])
 
     output = render(redis_conn)
     assert _value(output, "ingest_queue_wait_seconds_bucket", le="0.005") == 1
@@ -115,8 +110,7 @@ async def test_metrics_returns_503_when_redis_is_down(client: AsyncClient) -> No
     broken = mock.MagicMock(spec=redis.Redis)
     broken.pipeline.side_effect = redis.ConnectionError("down")
     broken.hgetall.side_effect = redis.ConnectionError("down")
-    broken.llen.side_effect = redis.ConnectionError("down")
-    broken.zcard.side_effect = redis.ConnectionError("down")
+    broken.xlen.side_effect = redis.ConnectionError("down")
     app.dependency_overrides[get_redis_connection] = lambda: broken
 
     r = await client.get("/metrics")

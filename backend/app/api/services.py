@@ -2,8 +2,8 @@ import redis
 from fastapi import APIRouter, Depends
 
 from app.config import get_settings
-from app.queue import get_redis_connection
 from app.schemas import ServiceErrorRate, ServiceErrorRates
+from app.stream import get_redis_connection
 
 router = APIRouter(prefix="/services", tags=["services"])
 
@@ -17,7 +17,7 @@ def get_error_rates(
     # Sync handler on purpose: the redis client is blocking, so FastAPI runs
     # this in its threadpool instead of stalling the event loop.
     settings = get_settings()
-    # Read-only snapshot of the worker's window. The worker only trims a
+    # Read-only snapshot of the consumer's window. The consumer only trims a
     # service's sets when that service logs, so quiet services can be stale.
     services = []
     for raw_key in redis_conn.scan_iter(match=f"{EVENTS_PREFIX}*"):
