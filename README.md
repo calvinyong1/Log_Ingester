@@ -16,7 +16,7 @@ React dashboard.
 Backend, consumer, and dashboard all work end to end locally via Docker
 Compose. Deployment is out of scope for now (see Future improvements).
 
-- `POST /logs` — requires an `X-API-Key` header; adds a log event to a Redis Stream; returns `202` with an `event_id` (no database `id` — the consumer saves it asynchronously). Messages are capped at 8192 characters and timestamps must be within the last 30 days and no more than 5 minutes ahead (`422` otherwise). Delivery is at least once and a redelivered `event_id` is stored once. Callers may send their own `event_id` (up to 64 characters of letters, digits, `.`, `_`, `:` and `-`) so a resend after a timeout is safe. If Redis is unreachable it returns `503`
+- `POST /logs` — requires an `X-API-Key` header; adds a log event to a Redis Stream; returns `202` with an `event_id` (no database `id` — the consumer saves it asynchronously). Messages are capped at 8192 characters and timestamps must be within the last 30 days and no more than 5 minutes ahead (`422` otherwise). Delivery is at least once and a redelivered `event_id` is stored once. Callers may send their own `event_id` (up to 64 characters of letters, digits, `.`, `_`, `:` and `-`) so a resend after a timeout is safe. If Redis can't take the event (three attempts within 4 s) it returns `503`
 - `GET /logs` — query with filters (`service`, `level` (repeat it for several), `q` (case-insensitive substring of the message), `start`, `end`, `limit`, `cursor`); open, so the browser dashboard needs no secret. It is cursor-paged: the response is `{items, next_cursor}` (newest first, ties by id), and passing `next_cursor` back as `cursor` returns the next, older page; `next_cursor` is null on the last page. There is no `total`, because counting every match on each poll is what this avoids; the dashboard's "Events in range" tile comes from `/logs/histogram`. `q` scans the rows the other filters leave, so it stays quick at this scale; for large tables the next step is a `pg_trgm` GIN index on `message`
 - `GET /logs/services` — distinct service names, sorted; feeds the dashboard's service filter
 - `GET /logs/histogram` — per-level event counts in fixed time buckets (`service`, `level`, `q`, `start`, `end`, `buckets`; same filters as `GET /logs`), computed in the database so the chart covers the whole range
@@ -274,6 +274,49 @@ of each, measured with [`scripts/bench/`](scripts/bench/README.md).
   check with the worker stopped, `main` took 7.0 ms and this version 5.8 to 5.9 ms.
   The likely cause (an inference) is that RQ's forking kept the CPU awake. From 300
   to 900/s the median was 0.8 to 1.0 ms.
+
+### Publishing on the event loop
+
+`POST /logs` adds the event to the stream with `redis.asyncio` on the event loop, so
+the request no longer hands a blocking call to a worker thread. The limits are
+constants in `app/stream.py`: 40 connections, a 1 s wait for a free one, a 1 s connect
+and reply timeout, three attempts (0.1 s then 0.2 s apart) and 4 s in total, then `503`.
+A retry sends the same event with the same `event_id`, so the consumer saves it once.
+
+Before and after, same machine and session, 120 s per run with the load generator
+inside the compose network:
+
+| Measure | Sync client in a thread | Async client |
+|---|---|---|
+| API CPU per request at 600/s, ms (two runs) | 0.43, 0.48 | 0.32, 0.32 |
+| API CPU at 1,650/s (100% is one core) | 84% | 49% |
+| Server p95 at 1,650/s, ms | 88.5 | 1.7 |
+| 1,950/s | failed (one run) | passed (two of two) |
+
+On the async version alone, 2,400/s passed in two of two runs and 2,700/s in about half
+of eight. 2,850/s and above failed. Treat about 2,400/s as the highest rate that held on
+this machine.
+
+- **The limit is one API process.** At 2,700/s it used about 80% of one core while the
+  consumer, Redis and Postgres stayed far below theirs. Past that, a stall leaves a
+  backlog the process can't clear: CPU reaches 100%, requests wait for a Redis
+  connection, and the `503`s and client timeouts follow.
+- **What the stalls are.** Python's garbage collector pauses the process for about 30 ms
+  once a second (a full pass over about 109,000 long-lived objects). Seconds with more
+  full collections had longer event-loop lag. Moving those objects out of the
+  collector's reach cut the typical event-loop lag from about 35 ms to about 8 ms in a
+  benchmark copy; it isn't in this code. It did not remove every collapse, and what starts a collapse is
+  not known.
+- **A Redis outage now fails sooner.** At 200/s, a 2 s pause caused no `503`s in either
+  version. A 10 s pause caused 65 with the old code, which let requests wait, and 1,360
+  with this one, which gives up after about 4 s. Nothing accepted was lost in either.
+  Some events that got a `503` had already been added, so a caller that resends
+  without an `event_id` can store one twice.
+- **One uvicorn process only.** A second process was not clearly faster at 2,700/s, and
+  each would keep its own ingest counter, so `/metrics` would show about half the count.
+- **Setup:** Apple M2 with 8 GB, Docker given 8 CPUs, load generator on the same
+  machine, which was swapping. Results vary from run to run (2,100/s failed once and
+  passed once on the same code), and each run is two minutes.
 
 ## Retention and backups
 
