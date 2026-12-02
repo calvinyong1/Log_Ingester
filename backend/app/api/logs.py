@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 
 import redis
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -73,9 +72,7 @@ async def ingest_log(
     timestamp = payload.timestamp or datetime.now(UTC)
     event_id = payload.event_id or uuid.uuid4().hex
     try:
-        # publish is a blocking Redis call; keep it off the event loop.
-        await run_in_threadpool(
-            producer.publish,
+        await producer.publish(
             {
                 "event_id": event_id,
                 "request_id": request_id_var.get(),
@@ -83,7 +80,7 @@ async def ingest_log(
                 "level": payload.level,
                 "message": payload.message,
                 "timestamp": timestamp.isoformat(),
-            },
+            }
         )
     except redis.exceptions.RedisError as exc:
         logger.exception("Failed to publish log event")

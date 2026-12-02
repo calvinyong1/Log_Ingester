@@ -8,7 +8,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from app.main import app
 from app.metrics import INGESTED, QUEUE_WAIT_BUCKETS, record_pruned, record_queue_waits, render
-from app.stream import Entry, EventProducer, dead_letter, get_redis_connection
+from app.stream import STREAM, Entry, dead_letter, get_redis_connection, stream_fields
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def _value(output: bytes, name: str, **labels: str) -> float:
 
 def test_queue_depth_counts_unsaved_events(redis_conn) -> None:
     for _ in range(3):
-        EventProducer(redis_conn).publish({})
+        redis_conn.xadd(STREAM, stream_fields({}))
 
     assert _value(render(redis_conn), "ingest_queue_depth") == 3
 

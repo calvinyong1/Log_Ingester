@@ -54,7 +54,7 @@ async def test_ingest_returns_202_and_publishes_the_event(
     assert body["message"] == "boom"
     assert body["timestamp"] == ts.isoformat().replace("+00:00", "Z")
 
-    fake_producer.publish.assert_called_once()
+    fake_producer.publish.assert_awaited_once()
     (payload,), _ = fake_producer.publish.call_args
     assert payload["service"] == "auth-api"
     assert payload["level"] == "ERROR"

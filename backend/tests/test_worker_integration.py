@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 from app.models import LogEvent
-from app.stream import EventProducer, get_redis_connection
+from app.stream import get_producer
 
 
 def _redis_reachable() -> bool:
@@ -41,7 +41,8 @@ async def test_published_event_is_saved_by_the_live_consumer() -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
     service = f"itest-{uuid.uuid4().hex[:8]}"
-    EventProducer(get_redis_connection()).publish(
+    producer = await get_producer()
+    await producer.publish(
         {
             "service": service,
             "level": "INFO",

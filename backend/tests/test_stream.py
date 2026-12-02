@@ -1,5 +1,3 @@
-import json
-
 import fakeredis
 import pytest
 from pydantic import ValidationError
@@ -10,10 +8,10 @@ from app.stream import (
     GROUP,
     STREAM,
     Entry,
-    EventProducer,
     ack_and_delete,
     dead_letter,
     ensure_group,
+    stream_fields,
 )
 
 
@@ -27,15 +25,8 @@ def _read(r) -> list:
     return reply[0][1] if reply else []
 
 
-def test_publish_writes_one_json_field(r) -> None:
-    EventProducer(r).publish({"service": "a"})
-
-    [(_, fields)] = r.xrange(STREAM)
-    assert json.loads(fields[b"data"]) == {"service": "a"}
-
-
 def test_group_created_after_events_still_reads_them(r) -> None:
-    EventProducer(r).publish({"n": 1})
+    r.xadd(STREAM, stream_fields({"n": 1}))
 
     ensure_group(r)
     ensure_group(r)  # an existing group is not an error
@@ -45,7 +36,7 @@ def test_group_created_after_events_still_reads_them(r) -> None:
 
 def test_ack_and_delete_empties_the_stream_and_pending_list(r) -> None:
     for n in range(2):
-        EventProducer(r).publish({"n": n})
+        r.xadd(STREAM, stream_fields({"n": n}))
     ensure_group(r)
     ids = [entry_id.decode() for entry_id, _ in _read(r)]
 

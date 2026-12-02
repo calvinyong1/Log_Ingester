@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.db import Base
 from app.logging_config import request_id_var
 from app.models import LogEvent
-from app.stream import DEAD_STREAM, GROUP, STREAM, EventProducer, ensure_group
+from app.stream import DEAD_STREAM, GROUP, STREAM, ensure_group, stream_fields
 from app.worker.alerts import Notifier
 from app.worker.batch import process_batch
 from app.worker.consumer import Consumer
@@ -70,14 +70,13 @@ def consumer(session_factory, r) -> Consumer:
 
 def _publish(r, n: int = 1) -> None:
     for _ in range(n):
-        EventProducer(r).publish(
-            {
-                "service": "svc",
-                "level": "INFO",
-                "message": "hi",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        )
+        event = {
+            "service": "svc",
+            "level": "INFO",
+            "message": "hi",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        r.xadd(STREAM, stream_fields(event))
 
 
 def _read_as(r, name: str, start: str = ">", count: int = 1):
